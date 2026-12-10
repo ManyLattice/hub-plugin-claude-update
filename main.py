@@ -8,6 +8,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
+import addons
 import claude_update as cu
 
 WEB_PORT = int(os.environ.get("HUB_WEB_PORT", "8787"))
@@ -18,6 +19,9 @@ lock = threading.Lock()
 known = {"available": None, "checked": 0}
 acct = {"got": None, "at": 0}   # `claude auth status` starts a program: at most once a minute, «Проверить» asks at once
 job = {"state": "idle", "from": None, "to": None, "tail": "", "ts": 0}   # idle | running | done | failed
+ADDONS_S = 6 * 3600   # дополнения проверяем раз в 6 часов, «Проверить» - сразу
+found = {"rows": [], "at": 0, "checking": False, "error": ""}
+work = {"state": "idle", "now": None, "results": [], "ts": 0}   # обновление дополнений: idle | running | done
 
 
 def info(fresh=False):
@@ -58,6 +62,68 @@ def run_update():
     job.update(state="done" if ok and after else "failed", to=after, tail=out[-1500:], ts=time.time())
 
 
+def check_addons(fetch=True):
+    try:
+        rows = addons.collect(cu.config_home(), addons.data_dir(), addons.hub_config(), fetch=fetch)
+        found.update(rows=rows, at=time.time(), error="")
+    except Exception as e:
+        found.update(error=repr(e)[:300])
+    finally:
+        found["checking"] = False
+
+
+def start_check(fetch=True):
+    with lock:
+        if found["checking"]:
+            return
+        found["checking"] = True
+    threading.Thread(target=check_addons, args=(fetch,), daemon=True).start()
+
+
+def addons_info(fresh=False):
+    if not found["checking"] and work["state"] != "running" and (fresh or time.time() - found["at"] > ADDONS_S):
+        start_check()
+    return {**found, "work": work}
+
+
+def _commands(row):
+    if row["kind"] == "plugin":
+        return addons.plugin_commands(cu.find_claude(), row)
+    if row["kind"] == "mcp":
+        return addons.mcp_commands(row)
+    return None
+
+
+def update_one(row):
+    if row["kind"] == "skill":
+        src = next((s for s in addons.skill_sources(addons.data_dir()) if f"skill:{s['id']}" == row["id"]), None)
+        return addons.update_skill(addons.data_dir(), src) if src else (False, "источник скилла не найден")
+    out = []
+    for cmd, cwd in _commands(row) or []:
+        code, text = addons._run(cmd, cwd=cwd, env=cu.clean_env(), timeout=600)
+        out.append(text.strip())
+        if code:
+            return False, "\n".join(out)[-1500:]
+    return True, "\n".join(out)[-1500:]
+
+
+def run_addons(ids):
+    rows = {r["id"]: r for r in found["rows"]}
+    for i in ids:
+        row = rows.get(i)
+        work["now"] = i
+        if not row or row.get("action") != "update" or row.get("state") != "newer":
+            work["results"].append({"id": i, "ok": False, "text": "нечего обновлять"})
+            continue
+        try:
+            ok, text = update_one(row)
+        except Exception as e:
+            ok, text = False, repr(e)[:500]
+        work["results"].append({"id": i, "name": row["name"], "kind": row["kind"], "ok": ok, "text": text})
+    check_addons(fetch=False)
+    work.update(state="done", now=None, ts=time.time())
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def ours(self):
         origin = self.headers.get("Origin") or ""
@@ -89,6 +155,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         url = urlparse(self.path)
         q = parse_qs(url.query)
+        if url.path == "/addons":
+            return self.reply(200, addons_info(q.get("fresh") == ["1"]), origin)
         if url.path == "/account":
             try:
                 last = json.loads(q.get("last", ["[]"])[0])
@@ -107,8 +175,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         origin = self.ours()
         if not origin:
             return
-        if self.headers.get("X-Hub") != "1" or urlparse(self.path).path != "/update":
+        path = urlparse(self.path).path
+        if self.headers.get("X-Hub") != "1" or path not in ("/update", "/addons/update"):
             return self.reply(400, {"error": "не то действие"}, origin)
+        if path == "/addons/update":
+            try:
+                ids = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}").get("ids")
+            except (ValueError, AttributeError):
+                ids = None
+            if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+                return self.reply(400, {"error": "не названо, что обновлять"}, origin)
+            with lock:
+                if work["state"] == "running" or found["checking"]:
+                    return self.reply(409, {"error": "идёт проверка или обновление"}, origin)
+                work.update(state="running", now=None, results=[], ts=time.time())
+            threading.Thread(target=run_addons, args=(ids[:100],), daemon=True).start()
+            return self.reply(200, {"ok": True}, origin)
         with lock:
             if job["state"] == "running":
                 return self.reply(409, {"error": "обновление уже идёт"}, origin)

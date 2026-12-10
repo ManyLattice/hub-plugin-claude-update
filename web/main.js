@@ -4,6 +4,8 @@
 // Ниже блок «Аккаунт Claude»: кто вошёл и до какого числа (процесс плагина), какие сессии упали на ошибке входа
 // (по снимку страницы) и вход заново: сам вход ведёт поток ядра (/api/setup), а после успеха плагин один раз пишет
 // каждой упавшей сессии «продолжи».
+import { makeAddons } from "./addons.js";
+
 let hub = null, data = null, err = null, at = 0, timer = null, note = "", confirming = false;
 // какое обновление уже передано хабу: job.ts из процесса плагина; в браузере — чтобы перезагрузка страницы не просила снова
 const SENT = "claude-update.sent";
@@ -70,6 +72,7 @@ async function askRestart() {
 }
 
 let rootEl = null;
+let addonsUi = null;
 function versionsBox() {
   const el = hub.el;
   const box = el("div", "settings-sec");
@@ -129,7 +132,7 @@ function render() {
   const el = hub.el;
   const focused = document.activeElement?.classList?.contains("cu-code-in");
   const wrap = el("div", "cu-wrap");
-  wrap.append(versionsBox(), el("hr", "cu-sep"), accountBox());
+  wrap.append(versionsBox(), el("hr", "cu-sep"), accountBox(), el("hr", "cu-sep"), addonsUi.box());
   root.replaceChildren(wrap);
   const inp = focused && root.querySelector(".cu-code-in");
   if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
@@ -366,13 +369,14 @@ function idle(box, failed) {
 
 export default function register(h) {
   hub = h;
+  addonsUi = makeAddons({ hub, base, rerender: () => { rev++; render(); } });
   hub.addStyle("web/cu.css");
   hub.addSettings({
     id: "claude-update", title: "Claude Code",
     render(root) {
       rootEl = root;
       if (Date.now() - at > POLL_MS) load();
-      if (!accStarted) { accStarted = true; tickAccount(); }
+      if (!accStarted) { accStarted = true; tickAccount(); addonsUi.load(); }
       if (!root.firstChild || root._d !== data || root._n !== note || root._r !== rev) { root._d = data; root._n = note; root._r = rev; render(); }
     },
   });
