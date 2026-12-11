@@ -39,10 +39,21 @@ async function load(fresh = false) {
   render();
 }
 
+// писать сессиям по итогу работы плагина — только тому, кто первым взял ключ у процесса: localStorage знает один браузер,
+// а страница может быть открыта на нескольких устройствах; процесс молчит — не пишем никому
+async function claim(key) {
+  try {
+    const r = await fetch(`${base()}/claim`, { method: "POST", headers: { "X-Hub": "1", "Content-Type": "application/json" },
+                                               body: JSON.stringify({ key }) });
+    return r.ok && (await r.json()).ok === true;
+  } catch { return false; }
+}
+
 // обновилось — хаб перезапустит хаб-сессия (у плагина на это нет права); версия не сменилась — перезапуск не нужен
 async function restartHub(j) {
   localStorage.setItem(SENT, String(j.ts));
   if (!j.to || j.to === j.from) { note = `Уже последняя версия: ${j.to || j.from}.`; return; }
+  if (!(await claim(`update:${j.ts}`))) { note = `Claude Code обновлён: ${j.from} → ${j.to}.`; return; }
   const h = hubSession();
   if (!h) { note = `Claude Code обновлён: ${j.from} → ${j.to}. Хаб-сессии нет — перезапусти хаб сам: hub restart.`; return; }
   const r = await hub.post("/api/send", { session: h.name, action: true, text: `Claude Code обновлён: ${j.from} → ${j.to} `
@@ -192,6 +203,7 @@ async function continueFallen(j) {
   sending = true;
   localStorage.setItem(SENT_LOGIN, String(j.started));
   rev++; render();
+  if (!(await claim(`login:${j.started}`))) { sending = false; rev++; render(); return; }
   await loadAccount(true);
   const names = acc?.fallen?.names || [], ok = [], bad = [];
   for (const name of names) {

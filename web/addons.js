@@ -1,16 +1,21 @@
 // «Дополнения Claude»: плагины Claude Code, скиллы с известным источником и MCP. Процесс плагина (main.py) знает версии
-// и обновляет по кнопке; скилл внутри git-репо и новые скиллы для привязки передаются сессии hub-dev (их надо
-// закоммитить и привязать к профилям).
+// и обновляет по кнопке; скилл внутри git-репо и новые скиллы для привязки передаются по кнопке сессии, у которой
+// скилл разработчика хаба (иначе хаб-сессии): их надо закоммитить и привязать к профилям. Само страница не пишет никому.
 const KIND = { plugin: "Плагины Claude Code", skill: "Скиллы", mcp: "MCP" };
 const STATE = { latest: ["ok", "последняя"], newer: ["warn", "есть новее"], pinned: ["wait", "закреплена версия"],
                 deprecated: ["off", "автор забросил"], dirty: ["off", "есть свои правки"], unknown: ["", "неизвестно"],
                 "no-source": ["", "нет источника"] };
-const HANDOFF = "hub-dev";
+const DEV_SKILL = "core:hub-developer";
+
+// Кому передавать: сессия со скиллом разработчика хаба, иначе хаб-сессия (она разведёт сама).
+export function handoffTarget(sessions) {
+  const live = (sessions || []).filter((s) => !s.retired);
+  return live.find((s) => (s.tools || []).includes(DEV_SKILL)) || live.find((s) => s.kind === "hub") || null;
+}
 
 export function makeAddons({ hub, base, rerender }) {
-  let got = null, err = "", timer = null, note = "", confirmAll = false;
+  let got = null, err = "", timer = null, note = "", confirmAll = false, sentFor = 0;
   const openCalm = new Set();
-  const sentKey = "claude-update.addons-sent";
 
   async function load(fresh = false) {
     try {
@@ -18,39 +23,40 @@ export function makeAddons({ hub, base, rerender }) {
       got = await r.json(); err = "";
     } catch { got = null; err = "Процесс плагина не отвечает."; }
     const w = got?.work;
-    if (w?.state === "done" && w.ts > (Number(localStorage.getItem(sentKey)) || 0)) await afterWork(w);
     clearTimeout(timer);
     timer = setTimeout(() => load(), got?.checking || w?.state === "running" ? 2000 : 60000);
     rerender();
   }
 
-  function sessionNamed(name) {
-    return (hub.snapshot()?.sessions || []).find((s) => s.name === name) || (hub.snapshot()?.sessions || []).find((s) => s.kind === "hub");
-  }
+  function target() { return handoffTarget(hub.snapshot()?.sessions); }
 
   async function send(text) {
-    const s = sessionNamed(HANDOFF);
-    if (!s) return "нет сессии hub-dev и хаб-сессии";
+    const s = target();
+    if (!s) return "нет сессии разработчика хаба и хаб-сессии";
     const r = await hub.post("/api/send", { session: s.name, action: true, text });
     return r.error || "";
   }
 
-  async function afterWork(w) {
-    localStorage.setItem(sentKey, String(w.ts));
+  function workLine(w) {
     const ok = w.results.filter((x) => x.ok), bad = w.results.filter((x) => !x.ok);
-    const added = (got.rows || []).filter((r) => r.kind === "skill" && ok.some((x) => x.id === r.id)).flatMap((r) => r.added_before || []);
-    note = `Обновлено: ${ok.map((x) => x.name).join(", ") || "ничего"}${bad.length ? `; не вышло: ${bad.map((x) => x.name || x.id).join(", ")}` : ""}.`
+    return `Обновлено: ${ok.map((x) => x.name).join(", ") || "ничего"}${bad.length ? `; не вышло: ${bad.map((x) => x.name || x.id).join(", ")}` : ""}.`
       + (ok.length ? " Новые сессии возьмут сразу, остальные - после перезапуска хаба." : "");
-    if (added.length) {
-      const e = await send(`Кнопка «Дополнения Claude» поставила новые скиллы: ${added.join(", ")}. Привяжи их к профилям Claude.`);
-      note += e ? ` Привязку новых скиллов передать не вышло: ${e}.` : " Привязку новых скиллов передал hub-dev.";
-    }
+  }
+
+  function addedSkills(w) {
+    return w?.state === "done" ? (w.results || []).filter((x) => x.ok).flatMap((x) => x.added || []) : [];
+  }
+
+  async function passAdded(w) {
+    const added = addedSkills(w);
+    const e = await send(`Кнопка «Дополнения Claude» поставила новые скиллы: ${added.join(", ")}. Привяжи их к профилям Claude.`);
+    if (!e) sentFor = w.ts;
+    note = e ? `Передать не вышло: ${e}.` : `Привязку новых скиллов передал ${target()?.name || "хабу"}.`;
+    rerender();
   }
 
   async function update(ids) {
     confirmAll = false; note = "";
-    const rows = (got?.rows || []).filter((r) => ids.includes(r.id));
-    for (const r of rows) if (r.kind === "skill" && r.added?.length) r.added_before = r.added;
     try {
       const r = await fetch(`${base()}/addons/update`, { method: "POST", headers: { "X-Hub": "1", "Content-Type": "application/json" },
                                                          body: JSON.stringify({ ids }) });
@@ -63,7 +69,7 @@ export function makeAddons({ hub, base, rerender }) {
   async function handoff(row) {
     const e = await send(`Обнови скилл ${row.name} из ${row.repo} (кнопка «Дополнения Claude»: у источника новее, `
       + `${row.have || "?"} → ${row.new || "?"}). Он лежит в git-репо: обнови в своей ветке и сдай git.`);
-    note = e ? `Передать не вышло: ${e}` : `Обновление ${row.name} передано hub-dev.`;
+    note = e ? `Передать не вышло: ${e}` : `Обновление ${row.name} передано ${target()?.name || "хабу"}.`;
     rerender();
   }
 
@@ -90,8 +96,18 @@ export function makeAddons({ hub, base, rerender }) {
     if (!got) { sec.append(el("p", "hint", err || "Смотрю версии…")); return sec; }
     const at = got.at ? new Date(got.at * 1000).toLocaleString("ru", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
     const line = w.state === "running" ? `Обновляю${w.now ? " " + ((rows.find((r) => r.id === w.now) || {}).name || "") : ""}…`
-      : note || (got.checking && !rows.length ? "Проверяю источники, это до минуты…" : at ? `Проверено ${at}.` : "");
+      : note || (w.state === "done" && w.results?.length ? workLine(w) : "")
+        || (got.checking && !rows.length ? "Проверяю источники, это до минуты…" : at ? `Проверено ${at}.` : "");
     if (line) sec.append(el("p", "cu-hint", line));
+    const added = addedSkills(w);
+    if (added.length && sentFor !== w.ts && !busy) {
+      const p = el("p", "cu-hint", `Новые скиллы: ${added.join(", ")} - их надо привязать к профилям Claude. `);
+      const b = el("button", "btn small", "Передать в хаб");
+      b.type = "button";
+      b.addEventListener("click", () => { b.disabled = true; passAdded(w); });
+      p.append(b);
+      sec.append(p);
+    }
     for (const kind of ["plugin", "skill", "mcp"]) {
       const list = rows.filter((r) => r.kind === kind);
       if (!list.length) continue;
@@ -135,7 +151,7 @@ export function makeAddons({ hub, base, rerender }) {
       : r.added?.length ? `${label}, новые: ${r.added.length}` : label));
     const act = el("span", "cu-act");
     if (r.state === "newer" && !busy) {
-      const b = el("button", "btn small", r.action === "handoff" ? "Передать hub-dev" : "Обновить");
+      const b = el("button", "btn small", r.action === "handoff" ? "Передать в хаб" : "Обновить");
       b.type = "button";
       b.addEventListener("click", () => (r.action === "handoff" ? handoff(r) : update([r.id])));
       act.append(b);

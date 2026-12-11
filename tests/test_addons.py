@@ -195,3 +195,47 @@ class Plugins(Root):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Claims(unittest.TestCase):
+    def test_a_key_is_given_once_and_survives_a_restart(self):
+        import main
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"HUB_STATE_DIR": d}):
+            self.assertTrue(main.claim("update:1"))
+            self.assertFalse(main.claim("update:1"))
+            self.assertTrue(main.claim("login:2"))
+            with open(os.path.join(addons.data_dir(), "claims.json")) as f:
+                self.assertEqual(json.load(f), ["update:1", "login:2"])
+            for i in range(main.CLAIMS_KEEP + 5):
+                main.claim(f"k:{i}")
+            with open(os.path.join(addons.data_dir(), "claims.json")) as f:
+                self.assertEqual(len(json.load(f)), main.CLAIMS_KEEP)
+
+    def test_new_skills_of_an_update_reach_the_result(self):
+        import main
+        from unittest import mock
+        row = {"id": "s", "name": "S", "kind": "skill", "action": "update", "state": "newer", "added": ["s-new"]}
+        with mock.patch.dict(main.found, rows=[row]), mock.patch.object(main, "update_one", return_value=(True, "")), \
+                mock.patch.object(main, "check_addons"):
+            main.work.update(state="running", results=[])
+            main.run_addons(["s"])
+        self.assertEqual(main.work["results"][0]["added"], ["s-new"])
+        self.assertEqual(main.work["state"], "done")
+
+
+class Target(unittest.TestCase):
+    def pick(self, sessions):
+        js = ("import { handoffTarget } from './web/addons.js';"
+              f"console.log(JSON.stringify(handoffTarget({json.dumps(sessions)})?.name ?? null));")
+        out = subprocess.run(["node", "--input-type=module", "-e", js], capture_output=True, text=True, check=True,
+                             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        return json.loads(out.stdout)
+
+    def test_the_hub_developer_skill_picks_the_session_not_its_name(self):
+        self.assertEqual(self.pick([{"name": "hub", "kind": "hub"}, {"name": "dev", "kind": "work", "tools": ["core:hub-developer"]},
+                                    {"name": "hub-dev", "kind": "work", "tools": []}]), "dev")
+
+    def test_without_it_the_hub_session_gets_it(self):
+        self.assertEqual(self.pick([{"name": "hub-dev", "kind": "work"}, {"name": "hub", "kind": "hub"}]), "hub")
+        self.assertIsNone(self.pick([{"name": "x", "kind": "work"}]))

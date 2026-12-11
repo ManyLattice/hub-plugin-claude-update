@@ -119,9 +119,36 @@ def run_addons(ids):
             ok, text = update_one(row)
         except Exception as e:
             ok, text = False, repr(e)[:500]
-        work["results"].append({"id": i, "name": row["name"], "kind": row["kind"], "ok": ok, "text": text})
+        work["results"].append({"id": i, "name": row["name"], "kind": row["kind"], "ok": ok, "text": text,
+                                "added": list(row.get("added") or []) if ok else []})
     check_addons(fetch=False)
     work.update(state="done", now=None, ts=time.time())
+
+
+CLAIMS_KEEP = 50
+
+
+def claim(key):
+    """Первый, кто спросил ключ, получает True: страница пишет сессиям по итогу работы плагина ровно один раз,
+    сколько бы вкладок и устройств ни было открыто. Ключи лежат файлом в папке данных, переживают перезапуск."""
+    path = os.path.join(addons.data_dir(), "claims.json")
+    with lock:
+        try:
+            with open(path) as f:
+                keys = json.load(f)
+        except (OSError, ValueError):
+            keys = []
+        if not isinstance(keys, list):
+            keys = []
+        if key in keys:
+            return False
+        keys = (keys + [key])[-CLAIMS_KEEP:]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(keys, f)
+        os.replace(tmp, path)
+        return True
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -176,8 +203,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not origin:
             return
         path = urlparse(self.path).path
-        if self.headers.get("X-Hub") != "1" or path not in ("/update", "/addons/update"):
+        if self.headers.get("X-Hub") != "1" or path not in ("/update", "/addons/update", "/claim"):
             return self.reply(400, {"error": "не то действие"}, origin)
+        if path == "/claim":
+            try:
+                key = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}").get("key")
+            except (ValueError, AttributeError):
+                key = None
+            if not isinstance(key, str) or not key or len(key) > 100:
+                return self.reply(400, {"error": "нет ключа"}, origin)
+            return self.reply(200, {"ok": claim(key)}, origin)
         if path == "/addons/update":
             try:
                 ids = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}").get("ids")
