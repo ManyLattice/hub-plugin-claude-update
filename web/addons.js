@@ -13,6 +13,27 @@ export function handoffTarget(sessions) {
   return live.find((s) => (s.tools || []).includes(DEV_SKILL)) || live.find((s) => s.kind === "hub") || null;
 }
 
+// Имена скиллов, репо и версии приходят из чужих репо и уходят сессии словом владельца (action: true): в текст идёт
+// только безопасное (буквы, цифры, . _ - и / : @ у адреса репо), иначе репо мог бы пронести в сообщение указания.
+// версия - номер или sha, у скилла из git ещё дата коммита («8b1c526 2026-12-15»)
+const NAME = /^[A-Za-z0-9._-]{1,80}$/, REPO = /^[A-Za-z0-9._\/:@-]{1,200}$/, VER = /^[A-Za-z0-9._+-]{1,40}( \d{4}-\d{2}-\d{2})?$/;
+const ok = (re, s) => typeof s === "string" && re.test(s);
+
+// текст передачи новых скиллов: { text, dropped } - text null, если безопасных имён нет
+export function addedText(added) {
+  const good = (added || []).filter((n) => ok(NAME, n)), dropped = (added || []).length - good.length;
+  return { text: good.length ? `Кнопка «Дополнения Claude» поставила новые скиллы: ${good.join(", ")}. Привяжи их к профилям Claude.` : null, dropped };
+}
+
+// текст передачи обновления скилла из git-репо; null - в строке есть небезопасное, не передаём
+export function handoffText(row) {
+  const ver = (v) => (v == null || v === "" ? "?" : ok(VER, String(v)) ? String(v) : null);
+  const have = ver(row?.have), next = ver(row?.new);
+  if (!ok(NAME, row?.name) || !ok(REPO, row?.repo) || have === null || next === null) return null;
+  return `Обнови скилл ${row.name} из ${row.repo} (кнопка «Дополнения Claude»: у источника новее, ${have} → ${next}). `
+    + "Он лежит в git-репо: обнови в своей ветке и сдай git.";
+}
+
 export function makeAddons({ hub, base, rerender }) {
   let got = null, err = "", timer = null, note = "", confirmAll = false, sentFor = 0;
   const openCalm = new Set();
@@ -48,10 +69,11 @@ export function makeAddons({ hub, base, rerender }) {
   }
 
   async function passAdded(w) {
-    const added = addedSkills(w);
-    const e = await send(`Кнопка «Дополнения Claude» поставила новые скиллы: ${added.join(", ")}. Привяжи их к профилям Claude.`);
+    const { text, dropped } = addedText(addedSkills(w));
+    const odd = dropped ? ` Скиллов с необычными именами (${dropped}) не передал: привяжите их сами.` : "";
+    const e = text ? await send(text) : "";
     if (!e) sentFor = w.ts;
-    note = e ? `Передать не вышло: ${e}.` : `Привязку новых скиллов передал ${target()?.name || "хабу"}.`;
+    note = e ? `Передать не вышло: ${e}.` : text ? `Привязку новых скиллов передал ${target()?.name || "хабу"}.${odd}` : odd.trim();
     rerender();
   }
 
@@ -67,8 +89,9 @@ export function makeAddons({ hub, base, rerender }) {
   }
 
   async function handoff(row) {
-    const e = await send(`Обнови скилл ${row.name} из ${row.repo} (кнопка «Дополнения Claude»: у источника новее, `
-      + `${row.have || "?"} → ${row.new || "?"}). Он лежит в git-репо: обнови в своей ветке и сдай git.`);
+    const text = handoffText(row);
+    if (!text) { note = "Не передал: в имени, репо или версии скилла необычные знаки. Обновите его сами."; rerender(); return; }
+    const e = await send(text);
     note = e ? `Передать не вышло: ${e}` : `Обновление ${row.name} передано ${target()?.name || "хабу"}.`;
     rerender();
   }
